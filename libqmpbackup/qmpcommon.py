@@ -10,11 +10,11 @@ the LICENSE file in the top-level directory.
 """
 import os
 import logging
-from time import sleep
 import asyncio
-from qemu.qmp import EventListener, qmp_client
 from libqmpbackup import fs
+from libqmpbackup import vm
 from libqmpbackup.lib import json_pp
+from qemu.qmp import EventListener, qmp_client
 
 
 class QmpCommon:
@@ -23,6 +23,37 @@ class QmpCommon:
     def __init__(self, qmp):
         self.qmp = qmp
         self.log = logging.getLogger(__name__)
+        self.stop_backup = False
+
+    async def cancel_jobs(self, done_event):
+        """Cancel running jobs during abort operation"""
+        limit = 60
+        for retry in range(limit):
+            if retry >= limit:
+                self.log.warning(
+                    "Unable to cancel leftover backup jobs without reaching limit [%s]",
+                    limit,
+                )
+                break
+
+            jobs = await self.qmp.execute("query-block-jobs")
+            if len(jobs) == 0:
+                self.log.info("All block jobs cancelled.")
+                done_event.set()
+                break
+
+            for job in jobs:
+                if job["type"] != "backup" or not job["device"].startswith("qmpbackup"):
+                    continue
+                await self.qmp.execute(
+                    "block-job-cancel",
+                    arguments={
+                        "device": job["device"],
+                        "force": True,
+                    },
+                )
+
+            await asyncio.sleep(1)
 
     async def show_vm_state(self):
         """Show and check if virtual machine is in required
@@ -34,6 +65,24 @@ class QmpCommon:
         ):
             raise RuntimeError(f"VM not ready for backup, state: [{status}]")
         self.log.info("VM is in state: [%s]", status["status"])
+
+    async def query_tpm_state(self):
+        """Show and check if virtual machine has emulated tpm device"""
+        status = await self.qmp.execute("query-tpm")
+        if not status:
+            return
+
+        for state in status:
+            try:
+                tpm_type = state["options"]["type"]
+                tpm_id = state["id"]
+                if tpm_type == "emulator":
+                    self.log.warning(
+                        "VM seems to use emulated TPM device [%s]: additional files may require backup.",
+                        tpm_id,
+                    )
+            except KeyError:
+                pass
 
     async def show_name(self):
         """Show qemu version"""
@@ -141,7 +190,7 @@ class QmpCommon:
     async def remove_snapshot_access_devices(self, devices):
         """Cleanup named devices after executing blockdev-backup
         operation"""
-        self.log.info("Removing cbw devices from virtual machine")
+        self.log.info("Removing snapshot-access devices from virtual machine")
         for device in devices:
             targetdev = f"qmpbackup-{device.node_safe}-snap"
 
@@ -196,11 +245,10 @@ class QmpCommon:
 
     async def blockdev_replace(self, devices, action):
         """Issue qom command to switch disk device to copy-before-write filter"""
-        self.log.info("Activate copy-before-write filter")
         if action == "disable":
             self.log.info("Disable copy-before-write filter")
         else:
-            self.log.info("Disable copy-before-write filter")
+            self.log.info("Activate copy-before-write filter")
         for device in devices:
             target = f"qmpbackup-{device.node_safe}-cbw"
             if action == "disable":
@@ -223,9 +271,7 @@ class QmpCommon:
         if argv.level == "copy":
             bitmap_prefix = f"qmpbackup-{argv.level}"
         for device in devices:
-            node = device.node
-            if device.child_device is not None:
-                node = device.child_device
+            node = vm.get_node(device)
 
             cbwopt = {
                 "driver": "copy-before-write",
@@ -233,10 +279,10 @@ class QmpCommon:
                 "file": node,
                 "target": f"qmpbackup-{device.node_safe}-fleece",
                 "on-cbw-error": "break-snapshot",
-                "cbw-timeout": 45,
+                "cbw-timeout": argv.cbw_timeout,
             }
             if device.has_bitmap and argv.level in ("inc", "diff"):
-                bitmap = f"{bitmap_prefix}-{device.node_safe}-{uuid}"
+                bitmap = f"{bitmap_prefix}-{uuid}"
                 cbwopt["bitmap"] = {
                     "node": node,
                     "name": bitmap,
@@ -260,44 +306,52 @@ class QmpCommon:
         actions = []
         for device in devices:
             targetdev = f"qmpbackup-{device.node_safe}"
-            bitmap = f"{bitmap_prefix}-{device.node_safe}-{uuid}"
-            job_id = f"qmpbackup.{device.node_safe}.{os.path.basename(device.filename)}"
-
-            node = device.node
-            if device.child_device is not None:
-                node = device.child_device
+            bitmap = f"{bitmap_prefix}-{uuid}"
+            job_id = f"qmpbackup.{device.device}.{os.path.basename(device.filename)}"
+            node = vm.get_node(device)
 
             if (
                 not device.has_bitmap
-                and device.format != "raw"
                 and argv.level in ("full", "copy")
                 or device.has_bitmap
                 and argv.level in ("copy")
             ):
-                self.log.info(
-                    "Creating new bitmap: [%s] for device [%s]", bitmap, device.node
-                )
-                actions.append(
-                    self.transaction_bitmap_add(node, bitmap, persistent=persistent)
-                )
+                if device.format != "raw":
+                    self.log.info(
+                        "Creating new bitmap: [%s] using node [%s]: [%s]",
+                        bitmap,
+                        node,
+                        os.path.basename(device.filename),
+                    )
+                    actions.append(
+                        self.transaction_bitmap_add(node, bitmap, persistent=persistent)
+                    )
+                else:
+                    self.log.warning(
+                        "Creating new non-persistent bitmap: [%s] using node [%s] for raw device: [%s]",
+                        bitmap,
+                        node,
+                        os.path.basename(device.filename),
+                    )
+                    actions.append(
+                        self.transaction_bitmap_add(node, bitmap, persistent=False)
+                    )
 
-            if device.has_bitmap and argv.level in ("full") and device.format != "raw":
+            if device.has_bitmap and argv.level in ("full"):
                 self.log.info(
-                    "Clearing existing bitmap [%s] for device: [%s:%s]",
+                    "Clearing existing bitmap: [%s] using node [%s]: [%s]",
                     bitmap,
                     node,
                     os.path.basename(device.filename),
                 )
-                actions.append(self.transaction_bitmap_clear(device.node, bitmap))
+                actions.append(self.transaction_bitmap_clear(node, bitmap))
 
             compress = argv.compress
             if device.format == "raw" and compress:
                 compress = False
                 self.log.info("Disabling compression for raw device: [%s]", device.node)
 
-            if argv.level in ("full", "copy") or (
-                argv.level == "inc" and device.format == "raw"
-            ):
+            if argv.level in ("full", "copy"):
                 actions.append(
                     self.transaction_action(
                         "blockdev-backup",
@@ -379,20 +433,39 @@ class QmpCommon:
         actions = self.prepare_transaction(argv, devices, uuid)
         with self.qmp.listen(listener):
             await self.qmp.execute("transaction", arguments={"actions": actions})
-            _ = asyncio.create_task(self.progress(), name="progress")
+            self.log.info("Started backup transaction for [%s] devices", len(devices))
+            _ = asyncio.create_task(
+                self.progress(argv.progress_interval), name="progress"
+            )
             if qga is not False:
                 fs.thaw(qga)
             async for event in listener:
-                if event["event"] in ("BLOCK_JOB_CANCELLED", "BLOCK_JOB_ERROR"):
-                    raise RuntimeError(
-                        "Block job failed for device "
-                        f"[{event['data']['device']}]: [{event['event']}]",
-                    )
+                # block job was cancelled (likely by signal)
+                if event["event"] in ("BLOCK_JOB_CANCELLED"):
+                    self.log.error("Block job [%s] cancelled.", event["data"]["device"])
+                    break
+                # block job received an error, do not exit loop but wait for the
+                # BLOCK_JOB_COMPLETED event to report cause of error.
+                if event["event"] in ("BLOCK_JOB_ERROR"):
+                    self.log.error("Block job [%s] failed.", event["data"]["device"])
                 if event["event"] == "BLOCK_JOB_COMPLETED":
+                    error = None
+                    # check if the block completed event has an error set.
+                    try:
+                        error = event["data"]["error"]
+                    except KeyError:
+                        pass
+
+                    # report the failed job with correct reason
+                    if error:
+                        raise RuntimeError(
+                            "Block job failed for device "
+                            f"[{event['data']['device']}]: Reason: [{error}]",
+                        )
                     finished += 1
                     self.log.info("Block job [%s] finished", event["data"]["device"])
                 if len(devices) == finished:
-                    self.log.info("All backups finished")
+                    self.log.info("Backup for all [%s] devices finished.", finished)
                     break
 
     async def do_query_block(self):
@@ -409,10 +482,7 @@ class QmpCommon:
             if not dev.has_bitmap:
                 self.log.info("No bitmap set for device %s", dev.node)
                 continue
-
-            node = dev.node
-            if dev.child_device is not None:
-                node = dev.child_device
+            node = vm.get_node(dev)
 
             for bitmap in dev.bitmaps:
                 bitmap_name = bitmap["name"]
@@ -437,10 +507,12 @@ class QmpCommon:
                     arguments={"node": node, "name": bitmap_name},
                 )
 
-    async def progress(self):
+    async def progress(self, progress_interval):
         """Report progress for active block job"""
         while True:
-            sleep(1)
+            if self.stop_backup is True:
+                return
+            await asyncio.sleep(progress_interval)
             try:
                 jobs = await self.qmp.execute("query-block-jobs")
             except qmp_client.ExecInterruptedError as err:

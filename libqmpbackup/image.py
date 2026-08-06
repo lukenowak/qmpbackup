@@ -94,7 +94,6 @@ def create(argv, backupdir, blockdev):
     fleece_targets = {}
     timestamp = int(time())
     for dev in blockdev:
-
         nodname = dev.node
         if dev.node.startswith("#block"):
             log.warning(
@@ -107,7 +106,7 @@ def create(argv, backupdir, blockdev):
         if argv.no_subdir is True:
             targetdir = backupdir
         else:
-            targetdir = os.path.join(backupdir, nodname)
+            targetdir = os.path.join(backupdir, os.path.basename(dev.filename))
         os.makedirs(targetdir, exist_ok=True)
         if argv.no_timestamp and argv.level in ("copy", "full"):
             filename = f"{os.path.basename(dev.filename)}.partial"
@@ -142,6 +141,8 @@ def create(argv, backupdir, blockdev):
             "-o",
             f"size={dev.virtual_size}",
         ]
+        if dev.format != "raw":
+            fleece_cmd = fleece_cmd + opt
 
         try:
             log.info(
@@ -150,7 +151,7 @@ def create(argv, backupdir, blockdev):
                 dev.virtual_size,
             )
             log.debug(cmd)
-            subprocess.check_output(cmd)
+            subprocess.check_output(cmd, stderr=subprocess.STDOUT)
             backup_targets[dev.node] = target
 
             log.info(
@@ -159,11 +160,10 @@ def create(argv, backupdir, blockdev):
                 dev.virtual_size,
             )
             log.debug(fleece_cmd)
-            subprocess.check_output(fleece_cmd)
+            subprocess.check_output(fleece_cmd, stderr=subprocess.STDOUT)
             fleece_targets[dev.node] = fleece_targetfile
-
         except subprocess.CalledProcessError as errmsg:
-            raise RuntimeError from errmsg
+            raise RuntimeError(errmsg.stdout.decode()) from errmsg
 
     return backup_targets, fleece_targets
 

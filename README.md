@@ -40,12 +40,17 @@ project:
   - [Compressing backups](#compressing-backups)
   - [List devices suitable for backup](#list-devices-suitable-for-backup)
   - [Including raw devices (lvm, zfs, ceph)](#including-raw-devices-lvm-zfs-ceph)
+    - [Metadata qcow files for raw devices (lvm, zfs, ceph)](#metadata-qcow-files-for-raw-devices-lvm-zfs-ceph)
   - [List existing bitmaps](#list-existing-bitmaps)
   - [Cleanup bitmaps](#cleanup-bitmaps)
   - [Speed limit](#speed-limit)
 - [Hypervisors](#hypervisors)
   - [Proxmox](#proxmox)
 - [Limitations](#limitations)
+  - [Backing up libvirt virtual machines](#backing-up-libvirt-virtual-machines)
+  - [Backup target considerations](#backup-target-considerations)
+  - [TPM/SWTPM devices](#tpmswtpm-devices)
+  - [External Snapshots](#external-snapshots)
 
 <!-- END doctoc generated TOC please keep comment here to allow auto update -->
 
@@ -69,6 +74,12 @@ usually this happens by starting the virtual machine via:
  qemu-system-<arch> <options> -qmp unix:/path/to/socket,server,nowait
 ```
 
+You can also configure qemu to provide the QMP protocol via TCP endpoint:
+
+```
+ qemu-system-<arch> <options>  -qmp tcp:localhost:4444,server,wait=off
+```
+
 *qmpbackup* uses this socket to pass required commands to the virtual machine.
 
 `Note:` Use a dedicated socket for backup operations if possible, as qmp
@@ -90,6 +101,8 @@ In order to create a full backup use the following command:
  qmpbackup --socket /path/to/socket cleanup --remove-bitmaps
 # create a new full backup to an empty directory:
  qmpbackup --socket /path/to/socket backup --level full --target /tmp/backup/
+# example using a tcp endpoint:
+ qmpbackup --socket tcp:localhost:4444  backup --level full --target /tmp/backup/
 ```
 
 the command will create a new unique dirty bitmap and backup the virtual
@@ -142,7 +155,7 @@ cleanup bitmaps that are not required via:
 ```
 
 Alternatively you can specify the uuid to be used for the bitmap names during
-the first full backup you create. This way the bitmaps will be re-used and must
+the first full backup you create. This way the bitmaps will be reused and must
 not be cleaned:
 
 ```
@@ -190,6 +203,13 @@ Use the following options to QEMU to enable an guest agent socket:
    -device virtio-serial \
    -device "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0" \
 ```
+
+It is recommended to enable filesystem freeze during backup to ensure
+consistency.
+
+If the operating system running within the virtual machine does not include
+required agents and you need to ensure consistency, use the `--pause` option to
+suspend the virtual machine during backup operation and resume afterwards.
 
 ## Offline virtual machines
 
@@ -319,15 +339,54 @@ the created target images, but may slow down the backup operation.
 
 ## Including raw devices (lvm, zfs, ceph)
 
-Attached raw devices (format: raw) do not support incremental backup. The
-only way to create backups for these devices is to create a complete full
-or copy backup.
+Attached raw devices (format: raw) do not support persistent bitmaps, this
+means bitmaps will be lost if the qemu process is restarted.
 
 By default `qmpbackup` will ignore such devices, but you can use the
-`--include-raw` option to create a backup for those devices too.
+`--include-raw` option to create a backup for those devices.
 
-Of course, if you create an incremental backup for these devices, the complete
-image will be backed up.
+The Bitmap will then be created as non-persistent.
+
+The Resulting backup images are sparse files, incremental images will
+only contain the changed blocks:
+
+```
+ du -h *
+ 10M     FULL-1782888070-disk3.raw
+ 256K    INC-1782888113-disk3.raw
+```
+
+In order to restore them use regular cp commands:
+
+```
+ cp FULL-1782888070-disk3.raw restore.raw
+ cp --sparse=always INC-1782888113-disk3.raw restore.raw
+```
+
+### Metadata qcow files for raw devices (lvm, zfs, ceph)
+
+A better solution is to use the qcow2 data-file setting that has been
+introduced in later qemu versions. It allows to create metadata qcow images
+that can store the persistent bitmap information, but the real data can reside
+on any storage backend. This allows to use the full backup featureset.
+
+As example, you can create a metadata qcow image like so:
+
+```
+ # point the data-file to a temporary file, as create will overwrite whatever it finds here
+ qemu-img create -f qcow2 /vm1/metadata.qcow2 -o data_file=/tmp/TEMPFILE,data_file_raw=true ..
+ rm -f /tmp/TEMPFILE
+```
+
+And then modify the image to point where the real data is provided (for example
+a lvm device):
+
+```
+ qemu-img amend /vm1/metadata.qcow2 -o data_file=/dev/lvm/vm1,data_file_raw=true
+```
+
+Now configure the metadata image `/vm1/metadata.qcow2` as primary disk in your
+qemu command call.
 
 ## List existing bitmaps
 
@@ -393,11 +452,33 @@ After the VM has started, a new qmp socket is available for backup:
 
 # Limitations
 
-1) Using the QMP protocol it cannot be used together with libvirt as libvirt
+## Backing up libvirt virtual machines
+
+Using the QMP protocol it cannot be used together with libvirt as libvirt
 exclusively uses the virtual machines monitor socket. See
 [virtnbdbackup](https://github.com/abbbi/virtnbdbackup).
 
-2) QEMUs ```drive-backup``` function does currently not support dumping
-data as a stream, it also cannot work with fifo pipes as the blockdriver
-expects functions like ftruncate and fseek to work on the target file, so the
-backup target must be a directory.
+## Backup target considerations
+
+QEMUs ```drive-backup``` function does currently not support dumping data as a
+stream, it also cannot work with fifo pipes as the blockdriver expects
+functions like ftruncate and fseek to work on the target file, so the backup
+target must be a directory.
+
+## TPM/SWTPM devices
+
+Currently the utility will not handle backup of related (SW)TPM devices
+attached to the virtual machine. A warning will be issued if such devices are
+detected during backup.
+
+## External Snapshots
+
+In case a external snapshot is created for certain devices, as in:
+
+ ```
+ blockdev-add driver=qcow2 node-name=snap_1 file={"driver":"file","filename":"/mysnapshot.qcow2"}
+ blockdev-snapshot node=disk1 overlay=snap_1
+ ```
+
+the backup process will always backup the active snapshot device (the device
+"snap_1"), not the original file it is based on.

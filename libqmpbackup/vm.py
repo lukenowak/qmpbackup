@@ -38,6 +38,16 @@ class BlockDev:
     child_device: str
 
 
+def get_node(device):
+    """Return node name to use for operations depending on
+    existent child devices"""
+    node = device.node
+    if device.child_device is not None:
+        node = device.child_device
+
+    return node
+
+
 def get_block_devices(
     blockinfo, named_block_info, argv, excluded_disks, included_disks, uuid
 ):
@@ -70,7 +80,11 @@ def get_block_devices(
         child = None
         try:
             child = device["inserted"]["children"][0]["node-name"]
-            log.info("Child device detected: [%s]", child)
+            if child.startswith("#block"):
+                log.info("Child device detected but uses block notation, ignoring.")
+                child = None
+            else:
+                log.info("Child device detected: [%s]", child)
         except KeyError:
             pass
 
@@ -79,7 +93,10 @@ def get_block_devices(
             log.info("Child node detected, use named blockinfo for bitmap detection.")
             for named in named_block_info:
                 if named["node-name"] == child:
-                    bitmaps = named["dirty-bitmaps"]
+                    try:
+                        bitmaps = named["dirty-bitmaps"]
+                    except KeyError:
+                        pass
         else:
             if "dirty-bitmaps" in inserted:
                 bitmaps = inserted["dirty-bitmaps"]
@@ -103,9 +120,13 @@ def get_block_devices(
 
         try:
             backing_image = inserted["image"]["backing-image"]
-            backing_image = True
             filename = inserted["image"]["backing-image"]["filename"]
             diskformat = inserted["image"]["backing-image"]["format"]
+            log.warning(
+                "Attached device [%s] appears to be an active snapshot for [%s]",
+                device["inserted"]["node-name"],
+                filename,
+            )
         except KeyError:
             filename = inserted["image"]["filename"]
             diskformat = inserted["image"]["format"]
@@ -185,7 +206,6 @@ def get_block_devices(
                 "Device [%s] has no qdev required for CBW set, skipping.",
                 device["device"],
             )
-            continue
 
         log.debug("Adding device to device list: %s", device)
         blockdevs.append(

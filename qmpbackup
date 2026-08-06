@@ -29,36 +29,30 @@ from libqmpbackup import vm
 from libqmpbackup import image
 from libqmpbackup import version
 
-SIGNAL_CATCHED = False
+
+def remove_fleece_files(log, fleecefiles):
+    """Remove temporary fleece image files"""
+    log.info("Removing fleece image files")
+    for _, fleeceimage in fleecefiles.items():
+        if not os.path.exists(fleeceimage):
+            continue
+        try:
+            os.remove(fleeceimage)
+        except OSError as errmsg:
+            log.warning("Unable to cleanup fleece file: %s", errmsg)
 
 
-async def stop_jobs(blockdev, log, qmp, signal):
+async def stop_jobs(log, qemu_client, done_event, signum):
     """Catch signal: for some reason, cancelling the
     running block jobs with block-job-cancel issues
     a regular BLOCK_JOB_COMPLETED in the event loop,
     for some reason. Thus exit with different exit code
     by using global variable :/
     """
-    global SIGNAL_CATCHED
-    log.error("Caught signal: %s", signal)
+    log.error("Caught signal: %s", signum)
     log.error("Stopping backup jobs")
-    SIGNAL_CATCHED = True
-    jobs = await qmp.execute("query-block-jobs")
-    if len(jobs) == 0:
-        log.info("No running jobs found")
-    for job in jobs:
-        if job["type"] != "backup" or not job["device"].startswith("qmpbackup"):
-            continue
-        try:
-            await qmp.execute(
-                "block-job-cancel",
-                arguments={
-                    "device": job["device"],
-                    "force": True,
-                },
-            )
-        except qmp_client.ExecuteError as err:
-            log.info(err)
+    qemu_client.stop_backup = True
+    await qemu_client.cancel_jobs(done_event)
 
 
 async def main():
@@ -68,24 +62,33 @@ async def main():
         epilog=(
             "Examples:\n"
             "   # full backup with all attached disks:\n"
-            "\t%(prog)s --socket /tmp/sock backup --level full --target /backup/\n"
+            "\t%(prog)s --socket /path/to/qmp_socket backup --level full --target /backup/\n"
             "   # incremental backup with all attached disks:\n"
-            "\t%(prog)s --socket /tmp/sock backup --level inc --target /backup/\n"
+            "\t%(prog)s --socket /path/to/qmp_socket backup --level inc --target /backup/\n"
             "   # show attached block devices:\n"
-            "\t%(prog)s --socket /tmp/socket info --show blockdev\n"
+            "\t%(prog)s --socket /path/to/qmp_socket info --show blockdev\n"
             "   # full backup but exclude disk:\n"
-            "\t%(prog)s --socket /tmp/sock backup --level full --exclude ide0-hd0"
+            "\t%(prog)s --socket /path/to/qmp_socket backup --level full --exclude ide0-hd0"
             " --target /backup/\n"
+            "   # full backup freeze filesystems using qemu guest agent\n"
+            "\t%(prog)s --socket /path/to/qmp_socket --agent-socket /path/to/agent_socket "
+            "backup --level full --quiesce"
+            " --target /backup/\n"
+            "   # full backup using an tcp socket:\n"
+            "\t%(prog)s --socket tcp:localhost:4444 backup --level full --target /backup/\n"
         ),
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
-        "--socket", dest="socket", help="qmp socket to connect", required=1
+        "--socket",
+        dest="socket",
+        help="path to qmp socket file or tcp endpoint to connect",
+        required=1,
     )
     parser.add_argument(
         "--agent-socket",
         dest="agentsocket",
-        help="socket to use for communication with qemu agent",
+        help="path to socket file used for communication with qemu agent",
         required=False,
     )
     parser.add_argument(
@@ -172,6 +175,13 @@ async def main():
         required=False,
     )
     parser_backup.add_argument(
+        "--pause",
+        action="store_true",
+        help="Pause VM during backup",
+        required=False,
+        default=False,
+    )
+    parser_backup.add_argument(
         "-t", "--target", type=str, help="backup target directory", required=True
     )
     parser_backup.add_argument(
@@ -179,6 +189,20 @@ async def main():
         type=int,
         default=0,
         help="speed limit in bytes / second",
+        required=False,
+    )
+    parser_backup.add_argument(
+        "--progress-interval",
+        type=int,
+        default=20,
+        help="show backup job progress every X seconds default: %(default)s",
+        required=False,
+    )
+    parser_backup.add_argument(
+        "--cbw-timeout",
+        type=int,
+        default=45,
+        help="Copy-before-write timeout value default: %(default)s",
         required=False,
     )
     parser_backup.add_argument(
@@ -204,7 +228,7 @@ async def main():
     )
     parser_backup.add_argument(
         "--remove-delay",
-        help="Delay removal of attached disks (seconds)",
+        help="Delay removal of attached backup target disks (seconds)",
         default=0,
         type=int,
     )
@@ -261,11 +285,19 @@ async def main():
 
     new_monthly = False
     qmp = QMPClient()
-    log.info("Connecting QMP socket: [%s]", argv.socket)
     try:
-        await qmp.connect(argv.socket)
+        if argv.socket.startswith("tcp"):
+            _, host, port = argv.socket.split(":")
+            log.info("Connecting QMP endpoint: [%s:%s]", host, port)
+            await qmp.connect((host, port))
+        else:
+            log.info("Connecting QMP socket: [%s]", argv.socket)
+            await qmp.connect(argv.socket)
     except protocol.ConnectError as errmsg:
         log.fatal("Can't connect QMP socket [%s]: %s", argv.socket, errmsg)
+        sys.exit(1)
+    except ValueError:
+        log.fatal("Unable to parse specified socket parameter, requires: tcp:host:port")
         sys.exit(1)
 
     qemu_client = QmpCommon(qmp)
@@ -278,6 +310,8 @@ async def main():
 
     qemu_client.show_version()
     await qemu_client.show_name()
+
+    await qemu_client.query_tpm_state()
 
     excluded_disks = None
     included_disks = None
@@ -337,10 +371,8 @@ async def main():
                 log.error("Unable to get UUID for incremental backup: [%s]", errmsg)
                 sys.exit(1)
 
-    if action == "info":
+    if action in ("info", "cleanup"):
         argv.include_raw = True
-    if action == "cleanup":
-        argv.include_raw = False
 
     blockdev = vm.get_block_devices(
         await qemu_client.do_query_block(),
@@ -351,12 +383,13 @@ async def main():
         uuid,
     )
 
-    loop = asyncio.get_event_loop()
+    done_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
     for signame in ("SIGINT", "SIGTERM"):
         loop.add_signal_handler(
             getattr(signal, signame),
             lambda signame=signame: asyncio.create_task(
-                stop_jobs(blockdev, log, qmp, signame)
+                stop_jobs(log, qemu_client, done_event, signame)
             ),
         )
 
@@ -376,7 +409,7 @@ async def main():
                         'No bitmaps found for device: "%s:%s"', dev.node, dev.filename
                     )
                     continue
-                log.info("%s:", dev.node)
+                log.info("%s [%s]:", dev.node, dev.filename)
                 log.info("%s", lib.json_pp(dev.bitmaps))
 
     if action == "cleanup":
@@ -397,15 +430,8 @@ async def main():
         for device in blockdev:
             tdir = backupdir
             if not argv.no_subdir:
-                nodename = device.node
-                if device.node.startswith("#block"):
-                    nodename = device.device
-                tdir = os.path.join(backupdir, nodename)
-            if (
-                device.has_bitmap is False
-                and argv.level == "inc"
-                and device.format != "raw"
-            ):
+                tdir = os.path.join(backupdir, os.path.basename(device.filename))
+            if device.has_bitmap is False and argv.level == "inc":
                 log.error(
                     "[%s:%s] Incremental backup requested but no active bitmap has been found.",
                     device.node,
@@ -421,16 +447,10 @@ async def main():
                         tdir,
                     )
                     sys.exit(1)
-                if (
-                    not lib.check_bitmap_uuid(device.bitmaps, uuid)
-                    and device.format != "raw"
-                ):
+                if not lib.check_bitmap_uuid(device.bitmaps, uuid):
                     log.error("Unable to find any bitmap with uuid: [%s]", uuid)
                     sys.exit(1)
-                if (
-                    not lib.check_bitmap_state(device.node, device.bitmaps)
-                    and device.format != "raw"
-                ):
+                if not lib.check_bitmap_state(device.node, device.bitmaps):
                     log.error(
                         "Bitmap for device [%s:%s] is not in state ready for backup.",
                         device.node,
@@ -460,10 +480,19 @@ async def main():
             sys.exit(1)
 
         qga = False
-        if argv.agentsocket and argv.quiesce:
+        if argv.agentsocket and argv.quiesce and not argv.pause:
             qga = lib.connect_qaagent(argv.agentsocket)
             if qga:
                 fs.quiesce(qga)
+
+        paused = False
+        if argv.pause:
+            try:
+                await qemu_client.qmp.execute("stop")
+                paused = True
+                log.info("Paused/suspended virtual machine")
+            except QMPError as e:
+                log.warning("Unable to pause VM: [%s]", e)
 
         cbw_active = False
         try:
@@ -477,11 +506,24 @@ async def main():
             log.exception("Error executing backup: %s", errmsg)
             sys.exit(1)
         finally:
+            if paused is not False:
+                try:
+                    await qemu_client.qmp.execute("cont")
+                    log.info("Resumed virtual machine")
+                except QMPError:
+                    log.warning("Unable to resume VM: [%s]", e)
+
+            if qga is not False:
+                fs.thaw(qga)
+
+            if qemu_client.stop_backup is True:
+                log.info("Received signal, wait until all jobs have been cancelled.")
+                await done_event.wait()
+
             if int(argv.remove_delay) > 0:
                 log.info("Delay removal of devices by [%s] seconds", argv.remove_delay)
                 sleep(int(argv.remove_delay))
-            if qga is not False:
-                fs.thaw(qga)
+
             try:
                 await qemu_client.remove_snapshot_access_devices(blockdev)
             except QMPError as errmsg:
@@ -504,6 +546,9 @@ async def main():
             except QMPError as errmsg:
                 log.warning("Unable to cleanup fleece device: %s", errmsg)
 
+            if qemu_client.stop_backup is True:
+                remove_fleece_files(log, fleecefiles)
+
         if argv.level == "copy":
             blockdev = vm.get_block_devices(
                 await qemu_client.do_query_block(),
@@ -522,7 +567,7 @@ async def main():
                 task.cancel()
         await qmp.disconnect()
 
-        if SIGNAL_CATCHED is True:
+        if qemu_client.stop_backup is True:
             log.error("Backup aborted by signal.")
             sys.exit(1)
 
@@ -543,13 +588,7 @@ async def main():
                 tgtdir = os.path.dirname(new_filename)
                 os.symlink(new_filename, f"{tgtdir}/{argv.level.upper()}-{short}")
 
-        log.info("Removing fleece image files")
-        for _, fleeceimage in fleecefiles.items():
-            try:
-                os.remove(fleeceimage)
-            except OSError as errmsg:
-                log.error("Unable to remove file: %s", errmsg)
-                sys.exit(1)
+        remove_fleece_files(log, fleecefiles)
 
 
 if __name__ == "__main__":
